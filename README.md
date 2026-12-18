@@ -1,45 +1,44 @@
-# Drafts on Two Clocks — AstraInfer starter
+# AstraInfer — Drafts on Two Clocks
 
-## Current implementation
+High-throughput, low-jitter LLM inference engine for **Qwen/Qwen2.5-1.5B (FP16)** on **NVIDIA T4**, implementing packed hybrid batching, pre-allocated contiguous KV caching, replay-local prefix caching, and adaptive chunked prefill.
 
-`submission.py` exports `make_engine(context, variant)` and implements a
-correctness-first, per-request KV-cache engine.
+## Architecture Overview
 
-- Each request owns its own Transformers cache; no prompt-derived state is
-  shared across requests.
-- Every `step()` advances each already-decoding request by one token before
-  doing prefill work.
-- Exactly one prefill chunk is processed per call. `optimized` uses 32-token
-  chunks while any request is decoding, and 128-token chunks otherwise.
-  `ablation` always uses 128-token chunks.
-- The first output token is taken from the final prompt chunk's last-position
-  logits. Subsequent calls feed the last committed token.
-- `torch.argmax` supplies deterministic lowest-index tie breaking. EOS is
-  treated as an ordinary generated token; the full output budget is emitted.
+1. **Packed Hybrid Batching (`submission.py`)**:
+   - Packs all active decode tokens (`1` per decoding stream) and chunked prefill tokens into a **single `[1, N]` forward pass**, reading the 3 GB FP16 model weights once per step instead of once per active request.
+   - Uses a custom 4D causal + request-isolation attention mask (`attention_mask={"full_attention": mask}`) to skip Transformers' `create_causal_mask()` overhead, and `logits_to_keep` to compute `lm_head` only for tokens that emit a committed output.
+   - Falls back to native `is_causal=True` SDPA (`attention_mask={"full_attention": None}`) when a single active request is running alone.
+2. **Pre-Allocated Contiguous KV Cache (`_PackedReplayCache`)**:
+   - Pre-allocates a single `[2, num_layers, 1, num_kv_heads, capacity, head_dim]` FP16 tensor on CUDA, eliminating per-step `torch.cat` allocations and memory fragmentation.
+   - Compacts dead request tokens on request completion to keep active `kv_len` minimal.
+3. **Replay-Local Prefix Cache (`OrderedDict`, `PREFIX_BLOCK_SIZE=16`)**:
+   - Caches aligned 16-token KV prefix blocks seen within the current replay (capped at `MAX_CACHED_TOKENS=4096` with LRU eviction) and copies matching prefixes directly into newly admitted requests' KV slots.
+   - Starts completely empty on every `make_engine(context, variant)` call.
+4. **Adaptive Chunked Prefill & Ablation**:
+   - `optimized`: Uses `512`-token packed prefill budget when no streams are decoding (shortest-remaining-prefill-first), and `96`–`128`-token prefill budget when streams are actively decoding, plus prefix caching.
+   - `ablation`: Disables prefix caching and adaptive chunking (fixed `128`-token single-request prefill chunk) while keeping packed decode batching, isolating the effect of prefix reuse and adaptive chunking.
 
-This is the first scheduling hypothesis, not a measured winning configuration.
-The implementation deliberately uses the target model's normal forward path
-rather than custom CUDA kernels, so correctness and cache behavior can be
-validated before lower-level optimization.
+## Repository Layout
 
-## Run
+- `submission.py` — Judge adapter exporting `make_engine(context, variant)`
+- `benchmark/run_practice.py` — Official-contract practice driver, baseline reference engine, oracle verifier, and `results/practice.json` generator
+- `benchmark/prepare_inputs.py` — Tokenizes `public-workloads.json` with the pinned Qwen2.5-1.5B tokenizer
+- `benchmark/setup_t4.py` — Installs and verifies the pinned Colab T4 environment (`torch==2.12.0+cu126`, `transformers==5.15.1`)
+- `tests/test_engine.py` — Synthetic canary (`adapter-canary.json`) and edge-case exactness test suite
+- `colab.ipynb` — Google Colab T4 notebook for setup and benchmark execution
+- `requirements.txt` — Additional dependencies (none beyond the pinned kit environment)
 
-Use the supplied Colab notebook or install the pinned environment:
+## Reproduce `results/practice.json` (Colab T4)
+
+After running `python benchmark/setup_t4.py` on a Google Colab **T4 GPU** runtime, run:
 
 ```bash
-python benchmark/setup_t4.py
-python benchmark/prepare_inputs.py --out public-inputs.json
+python benchmark/run_practice.py --inputs public-inputs.json --out results/practice.json
 ```
 
-The participant kit does not include the organizer's replay driver. A public
-practice driver and three-trial results writer still need to be added and run
-on a hosted Colab T4 before `results/practice.json` or performance claims can
-be produced.
+## Local CPU Verification
 
-## Validation status
-
-- Python syntax compilation: passed in the build environment.
-- Transformers/Torch execution: not run here; those packages and an NVIDIA T4
-  are not available in this build environment.
-- Public trace exactness, latency, peak memory, and ablation measurements:
-  pending T4 execution.
+```bash
+python tests/test_engine.py
+python benchmark/run_practice.py --mock --trials 1 --out results/mock-practice.json
+```
